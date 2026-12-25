@@ -14,8 +14,10 @@ DB_PATH = DATA_DIR / "college.db"
 # Read the .env file into environment variables
 load_dotenv(BASE_DIR / ".env")
 
-# Which Claude model to use
-CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-5")
+# Groq settings: your secret key and which AI model to use
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
 # Maximum length of one reply, in tokens (roughly 3/4 of a word each)
-MAX_TOKENS = 64000
+# Kept small because Groq limits how many tokens we can use per minute
+MAX_TOKENS = 4096

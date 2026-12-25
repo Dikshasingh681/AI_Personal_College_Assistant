@@ -7,6 +7,7 @@ import streamlit as st
 
 from core.database import (add_message, create_chat, delete_chat, get_messages,
                            init_db, list_chats)
+from core.llm import AssistantError, stream_reply
 
 # ---------- Page setup ----------
 st.set_page_config(page_title="College Assistant", page_icon="🎓", layout="centered")
@@ -114,13 +115,22 @@ if prompt := st.chat_input("Ask me anything about your studies..."):
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    # Placeholder reply until we connect Claude in core/llm.py
-    reply = "🔧 I'm not connected to the AI yet. This is just the chat interface."
-    st.session_state.messages.append({"role": "assistant", "content": reply})
-    add_message(st.session_state.chat_id, "assistant", reply)
+    # Ask the AI and show its reply while it is being written
+    reply = ""
     with st.chat_message("assistant"):
-        st.markdown(reply)
+        try:
+            reply = st.write_stream(stream_reply(st.session_state.messages))
+            if not reply:
+                st.error("The AI sent an empty reply. Please try again.")
+        except AssistantError as error:
+            st.error(str(error))
 
-    # Redraw once so the new chat shows up in the sidebar list
-    if is_new_chat:
-        st.rerun()
+    # Save only complete replies, never error messages
+    if reply:
+        st.session_state.messages.append({"role": "assistant", "content": reply})
+        add_message(st.session_state.chat_id, "assistant", reply)
+
+        # Redraw once so the new chat shows up in the sidebar list
+        # (skipped after an error, because redrawing would hide the message)
+        if is_new_chat:
+            st.rerun()
