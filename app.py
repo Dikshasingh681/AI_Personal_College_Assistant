@@ -51,13 +51,16 @@ def message_text(content) -> str:
 
 # ---------- Sidebar ----------
 with st.sidebar:
+    if st.button("⬆️ Upload a document", type="primary", use_container_width=True):
+        st.switch_page("pages/1_Documents.py")
+
     st.header("📎 Attach notes")
     st.multiselect(
         "Choose PDFs or images to ask about",
         options=[],  # filled from your uploaded documents later
-        placeholder="No documents uploaded yet",
+        placeholder="Coming in the next step",
+        disabled=True,
     )
-    st.caption("Upload files on the **Documents** page.")
 
     st.divider()
     if st.button("➕ New chat", use_container_width=True):
@@ -95,6 +98,8 @@ if not st.session_state.messages:
             "- 📝 plan your study and revision\n\n"
             "What would you like to do today?"
         )
+        if st.button("⬆️ Upload a PDF or notes"):
+            st.switch_page("pages/1_Documents.py")
 
 # ---------- Show the conversation so far ----------
 for msg in st.session_state.messages:
