@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS documents (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     filename     TEXT    NOT NULL,         -- original name, e.g. DBMS_notes.pdf
     stored_path  TEXT    NOT NULL,         -- where the file is saved in data/uploads/
-    file_type    TEXT    NOT NULL,         -- pdf / image
+    file_type    TEXT    NOT NULL,         -- pdf / image / text / word / powerpoint
     subject      TEXT,
     uploaded_at  TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
