@@ -2,13 +2,15 @@
 
 import groq
 
-from core.config import GROQ_API_KEY, GROQ_MODEL, MAX_TOKENS
+from core.config import GROQ_API_KEY, GROQ_MODEL, GROQ_VISION_MODEL, MAX_INPUT_CHARS, MAX_TOKENS
 
 # Tells the AI how to behave. Sent at the start of every request.
 SYSTEM_PROMPT = """You are a friendly personal assistant for a college student.
 Help with understanding topics, solving doubts, and planning studies.
 Explain in simple words, step by step, with short examples.
-If you are not sure about something, say so instead of guessing."""
+If you are not sure about something, say so instead of guessing.
+When the student attaches files, answer from them and mention the page or slide.
+If the answer is not in the parts you were given, say so."""
 
 
 class AssistantError(Exception):
@@ -24,20 +26,56 @@ def get_client() -> groq.Groq:
     return groq.Groq(api_key=GROQ_API_KEY)
 
 
-def stream_reply(messages: list[dict]):
-    """Send the whole conversation to the AI and yield the reply piece by piece."""
+def fit_history(messages: list[dict], limit: int) -> list[dict]:
+    """Keep the newest messages that fit in `limit` characters."""
+    kept = []
+    for message in reversed(messages):
+        if limit <= 0:
+            break
+        text = message["content"]
+        if len(text) > limit:
+            text = text[:limit] + " ... (shortened)"
+        kept.insert(0, {"role": message["role"], "content": text})
+        limit -= len(text)
+    return kept
+
+
+def stream_reply(messages: list[dict], attachments: dict | None = None):
+    """Send the conversation to the AI and yield the reply piece by piece.
+
+    `messages` have plain text content; the last one is the new question.
+    `attachments` comes from build_attachments() in core/documents.py.
+    """
+    question = messages[-1]["content"]
+    options = {"model": GROQ_MODEL}
+
+    if attachments and attachments["text"]:
+        question = f"My files:\n\n{attachments['text']}\n\nMy question: {question}"
+
+    history = fit_history(messages[:-1], MAX_INPUT_CHARS - len(question))
+
+    if attachments and attachments["images"]:
+        # Images need a different model, and the message becomes a list of blocks
+        options = {"model": GROQ_VISION_MODEL, "reasoning_effort": "none"}
+        question = [{"type": "text", "text": question}] + [
+            {"type": "image_url", "image_url": {"url": url}} for url in attachments["images"]
+        ]
+
     client = get_client()
     try:
         stream = client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[{"role": "system", "content": SYSTEM_PROMPT}] + messages,
+            messages=[{"role": "system", "content": SYSTEM_PROMPT}] + history
+                     + [{"role": "user", "content": question}],
             max_completion_tokens=MAX_TOKENS,
             stream=True,
+            **options,
         )
         for chunk in stream:
             # Some chunks carry no answer text (for example the last one)
             if chunk.choices and chunk.choices[0].delta.content:
                 yield chunk.choices[0].delta.content
+            if chunk.choices and chunk.choices[0].finish_reason == "length":
+                yield "\n\n*(I reached the length limit. Ask me to continue.)*"
 
     # Specific problems first, general ones last
     except groq.AuthenticationError as error:
@@ -47,7 +85,8 @@ def stream_reply(messages: list[dict]):
                              "If it keeps happening, you may have used up today's limit.") from error
     except groq.APIStatusError as error:
         if error.status_code == 413:
-            raise AssistantError("This chat is too long for your Groq limit. Start a new chat.") from error
+            raise AssistantError("That is too much text for one request. "
+                                 "Ask a shorter question or attach fewer files.") from error
         raise AssistantError(f"Groq could not answer (error {error.status_code}). Try again later.") from error
     except groq.APIConnectionError as error:
         raise AssistantError("Could not reach Groq. Check your internet connection.") from error

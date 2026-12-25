@@ -2,7 +2,10 @@
 
 import base64
 import io
+import math
+import re
 import uuid
+from functools import lru_cache
 from pathlib import Path
 
 import docx
@@ -10,7 +13,7 @@ import pptx
 import pypdf
 from PIL import Image, ImageOps
 
-from core.config import UPLOADS_DIR
+from core.config import MAX_DOCUMENT_CHARS, UPLOADS_DIR
 from core.database import add_document, delete_document, get_document
 
 # Which file endings we accept, and how each one is read
@@ -25,6 +28,13 @@ FILE_TYPES = {
 
 MAX_FILE_MB = 32
 MAX_IMAGE_SIDE = 1600  # pixels; bigger images are made smaller before sending
+MAX_IMAGES = 1         # images per question, to stay within Groq's limit
+PART_CHARS = 1500      # files are cut into parts of about this size
+
+# Common words that don't help to find the right page
+STOP_WORDS = set("""a about an and any are as at be by can do does explain file for from give
+how i in is it its me my of on or please tell that the this to was what when where which
+who why will with you your""".split())
 
 
 class DocumentError(Exception):
@@ -173,20 +183,110 @@ def prepare_image(data: bytes) -> bytes:
 
 
 # ---------- For the chat ----------
-def to_content_block(doc_id: int) -> dict:
-    """Turn a saved document into a block we can send with a chat message."""
-    document = get_document(doc_id)
-    if document is None:
-        raise DocumentError("This document no longer exists.")
-    try:
-        data = (UPLOADS_DIR / document["stored_path"]).read_bytes()
-    except FileNotFoundError as error:
-        raise DocumentError(f"The file for '{document['filename']}' is missing. "
-                            "Delete it and upload it again.") from error
+def build_attachments(doc_ids: list[int], question: str, previous_question: str = "") -> dict:
+    """Collect what the AI needs from the chosen files to answer a question.
 
-    if document["file_type"] == "image":
-        encoded = base64.b64encode(prepare_image(data)).decode()
-        return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}}
+    Returns {"text": ..., "images": [...], "sources": "notes.pdf (Page 2)"}.
+    """
+    parts, images, sources = [], [], []
+    for doc_id in doc_ids:
+        document = get_document(doc_id)
+        if document is None:
+            raise DocumentError("One of the chosen files no longer exists.")
+        name = document["filename"]
+        try:
+            if document["file_type"] == "image":
+                images.append(image_url(document["stored_path"]))
+                sources.append(name)
+            else:
+                text = load_text(document["stored_path"], document["file_type"])
+                parts += [(name, label, part) for label, part in split_parts(text)]
+        except FileNotFoundError as error:
+            raise DocumentError(f"The file for '{name}' is missing. "
+                                "Delete it and upload it again.") from error
 
-    text = extract_text(data, document["file_type"])
-    return {"type": "text", "text": f"File: {document['filename']}\n\n{text}"}
+    if len(images) > MAX_IMAGES:
+        raise DocumentError(f"Please attach only {MAX_IMAGES} image at a time.")
+
+    chosen = choose_parts(parts, question, previous_question)
+    text = "\n\n".join(f"[{name}, {label}]\n{part}" for name, label, part in chosen)
+    if len(chosen) < len(parts):
+        text = "(Only some parts of the files are shown here, not everything.)\n\n" + text
+
+    # List each file once, with the pages we used
+    for name in dict.fromkeys(name for name, _, _ in chosen):
+        labels = dict.fromkeys(label for n, label, _ in chosen if n == name)
+        sources.append(f"{name} ({', '.join(labels)})")
+    return {"text": text, "images": images, "sources": "; ".join(sources)}
+
+
+def image_url(stored_path: str) -> str:
+    """The image written as text (base64), which is how Groq accepts it."""
+    data = prepare_image((UPLOADS_DIR / stored_path).read_bytes())
+    return "data:image/jpeg;base64," + base64.b64encode(data).decode()
+
+
+@lru_cache(maxsize=20)
+def load_text(stored_path: str, file_type: str) -> str:
+    """Text of a saved file. Remembered, so big PDFs are only read once."""
+    return extract_text((UPLOADS_DIR / stored_path).read_bytes(), file_type)
+
+
+def split_parts(text: str) -> list[tuple[str, str]]:
+    """Cut text into (label, text) parts, like ("Page 3", "...")."""
+    # Splitting on the [Page 3] markers gives: before, label, text, label, text, ...
+    pieces = re.split(r"^\[((?:Page|Slide) \d+)\]$", text, flags=re.MULTILINE)
+    if len(pieces) > 1:
+        sections = list(zip(pieces[1::2], pieces[2::2]))
+        return [(label, part) for label, body in sections for part in cut(body.strip())]
+    return [(f"Part {number}", part) for number, part in enumerate(cut(text), start=1)]
+
+
+def cut(text: str) -> list[str]:
+    """Cut long text into pieces of at most PART_CHARS, at line ends if possible."""
+    pieces = []
+    while len(text) > PART_CHARS:
+        end = text.rfind("\n", 1, PART_CHARS)
+        if end == -1:
+            end = PART_CHARS
+        pieces.append(text[:end])
+        text = text[end:].lstrip("\n")
+    if text.strip():
+        pieces.append(text)
+    return pieces
+
+
+def choose_parts(parts: list, question: str, previous_question: str) -> list:
+    """Pick the parts that best match the question and fit the size limit."""
+    if sum(len(part) for _, _, part in parts) <= MAX_DOCUMENT_CHARS:
+        return parts  # everything fits
+
+    # The previous question helps with follow-ups like "give me an example"
+    words = {
+        word for word in re.findall(r"\w+", f"{question} {previous_question}".lower())
+        if len(word) > 1 and word not in STOP_WORDS
+    }
+    lowered = [part.lower() for _, _, part in parts]
+
+    scores = [0.0] * len(parts)
+    for word in words:
+        # \b = start of a word, so "key" finds "keys" but not "monkey"
+        pattern = re.compile(r"\b" + re.escape(word))
+        matches = [i for i, part in enumerate(lowered) if pattern.search(part)]
+        for i in matches:
+            scores[i] += math.log(1 + len(parts) / len(matches))  # rare words count more
+
+    # If the question names a page ("explain page 3"), put that page first
+    asked = {" ".join(m) for m in re.findall(r"\b(page|slide)\s+(\d+)\b", question.lower())}
+    for i, (_, label, _) in enumerate(parts):
+        if label.lower() in asked:
+            scores[i] += 1000
+
+    # Best score first. sorted() keeps equal ones in their original order.
+    chosen, used = [], 0
+    for i in sorted(range(len(parts)), key=lambda i: -scores[i]):
+        size = len(parts[i][2])
+        if used + size <= MAX_DOCUMENT_CHARS:
+            chosen.append(i)
+            used += size
+    return [parts[i] for i in sorted(chosen)]  # back in reading order

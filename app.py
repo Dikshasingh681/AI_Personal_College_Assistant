@@ -6,7 +6,8 @@ Run with:  streamlit run app.py
 import streamlit as st
 
 from core.database import (add_message, create_chat, delete_chat, get_messages,
-                           init_db, list_chats)
+                           init_db, list_chats, list_documents)
+from core.documents import DocumentError, build_attachments
 from core.llm import AssistantError, stream_reply
 
 # ---------- Page setup ----------
@@ -43,10 +44,19 @@ def start_new_chat():
 
 
 def message_text(content) -> str:
-    """Readable text of a message (plain text now, a list of blocks later)."""
+    """Readable text of a message (plain text, or a list of blocks if files were used)."""
     if isinstance(content, str):
         return content
     return "".join(block.get("text", "") for block in content if block.get("type") == "text")
+
+
+def show_message(content):
+    """Show a message and, below it, which files the answer came from."""
+    st.markdown(message_text(content))
+    if isinstance(content, list):
+        for block in content:
+            if block.get("type") == "sources":
+                st.caption(f"📎 Read from: {block['text']}")
 
 
 # ---------- Sidebar ----------
@@ -55,12 +65,20 @@ with st.sidebar:
         st.switch_page("pages/1_Documents.py")
 
     st.header("📎 Attach notes")
-    st.multiselect(
-        "Choose PDFs or images to ask about",
-        options=[],  # filled from your uploaded documents later
-        placeholder="Coming in the next step",
-        disabled=True,
+    file_names = {doc["id"]: doc["filename"] for doc in list_documents()}
+
+    # Streamlit forgets this choice when you visit another page, so we keep a
+    # copy in "attached_copy". Deleted files are left out.
+    chosen = st.session_state.get("attached", st.session_state.get("attached_copy", []))
+    st.session_state.attached = [doc_id for doc_id in chosen if doc_id in file_names]
+    attached_ids = st.multiselect(
+        "Choose files to ask about",
+        options=list(file_names),
+        format_func=file_names.get,
+        key="attached",
+        placeholder="Choose files" if file_names else "No documents uploaded yet",
     )
+    st.session_state.attached_copy = attached_ids
 
     st.divider()
     if st.button("➕ New chat", use_container_width=True):
@@ -104,7 +122,7 @@ if not st.session_state.messages:
 # ---------- Show the conversation so far ----------
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
-        st.markdown(message_text(msg["content"]))
+        show_message(msg["content"])
 
 # ---------- Handle a new message ----------
 if prompt := st.chat_input("Ask me anything about your studies..."):
@@ -121,19 +139,33 @@ if prompt := st.chat_input("Ask me anything about your studies..."):
         st.markdown(prompt)
 
     # Ask the AI and show its reply while it is being written
+    history = [{"role": m["role"], "content": message_text(m["content"])}
+               for m in st.session_state.messages]
+    earlier_questions = [m["content"] for m in history[:-1] if m["role"] == "user"]
+    attachments = None
     reply = ""
     with st.chat_message("assistant"):
         try:
-            reply = st.write_stream(stream_reply(st.session_state.messages))
+            if attached_ids:
+                with st.spinner("Reading your files..."):
+                    attachments = build_attachments(
+                        attached_ids, prompt, earlier_questions[-1] if earlier_questions else "")
+            reply = st.write_stream(stream_reply(history, attachments))
             if not reply:
                 st.error("The AI sent an empty reply. Please try again.")
-        except AssistantError as error:
+            elif attachments:
+                st.caption(f"📎 Read from: {attachments['sources']}")
+        except (AssistantError, DocumentError) as error:
             st.error(str(error))
 
     # Save only complete replies, never error messages
     if reply:
-        st.session_state.messages.append({"role": "assistant", "content": reply})
-        add_message(st.session_state.chat_id, "assistant", reply)
+        content = reply
+        if attachments:  # remember which files were used
+            content = [{"type": "text", "text": reply},
+                       {"type": "sources", "text": attachments["sources"]}]
+        st.session_state.messages.append({"role": "assistant", "content": content})
+        add_message(st.session_state.chat_id, "assistant", content)
 
         # Redraw once so the new chat shows up in the sidebar list
         # (skipped after an error, because redrawing would hide the message)
