@@ -51,11 +51,13 @@ def message_text(content) -> str:
 
 
 def show_message(content):
-    """Show a message and, below it, which files the answer came from."""
+    """Show a message and, below it, the changes made and the files used."""
     st.markdown(message_text(content))
     if isinstance(content, list):
         for block in content:
-            if block.get("type") == "sources":
+            if block.get("type") == "action":
+                st.text(block["text"])  # e.g. "✅ Task added: ..."
+            elif block.get("type") == "sources":
                 st.caption(f"📎 Read from: {block['text']}")
 
 
@@ -143,6 +145,7 @@ if prompt := st.chat_input("Ask me anything about your studies..."):
                for m in st.session_state.messages]
     earlier_questions = [m["content"] for m in history[:-1] if m["role"] == "user"]
     attachments = None
+    notes = []  # stream_reply() adds a line here for every change it makes
     reply = ""
     with st.chat_message("assistant"):
         try:
@@ -150,24 +153,34 @@ if prompt := st.chat_input("Ask me anything about your studies..."):
                 with st.spinner("Reading your files..."):
                     attachments = build_attachments(
                         attached_ids, prompt, earlier_questions[-1] if earlier_questions else "")
-            reply = st.write_stream(stream_reply(history, attachments))
-            if not reply:
+            reply = st.write_stream(stream_reply(history, attachments, notes))
+            if not reply and not notes:
                 st.error("The AI sent an empty reply. Please try again.")
             elif attachments:
                 st.caption(f"📎 Read from: {attachments['sources']}")
         except (AssistantError, DocumentError) as error:
             st.error(str(error))
 
-    # Save only complete replies, never error messages
-    if reply:
+        # A change can be saved even if the reply failed afterwards. Say so,
+        # otherwise the student might ask again and add the same task twice.
+        if notes and not reply:
+            saved_text = "I couldn't finish my reply, but this change was saved:"
+            st.markdown(saved_text)
+        for note in notes:
+            st.text(note)
+
+    # Save complete replies and changes that were made, never error messages
+    if reply or notes:
         content = reply
-        if attachments:  # remember which files were used
-            content = [{"type": "text", "text": reply},
-                       {"type": "sources", "text": attachments["sources"]}]
+        if attachments or notes:  # remember the changes made and the files used
+            content = [{"type": "text", "text": reply or saved_text}]
+            content += [{"type": "action", "text": note} for note in notes]
+            if attachments:
+                content.append({"type": "sources", "text": attachments["sources"]})
         st.session_state.messages.append({"role": "assistant", "content": content})
         add_message(st.session_state.chat_id, "assistant", content)
 
         # Redraw once so the new chat shows up in the sidebar list
         # (skipped after an error, because redrawing would hide the message)
-        if is_new_chat:
+        if is_new_chat and reply:
             st.rerun()
