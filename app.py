@@ -3,12 +3,17 @@
 Run with:  streamlit run app.py
 """
 
+from datetime import date
+
 import streamlit as st
 
 from core.database import (add_message, create_chat, delete_chat, get_messages,
-                           init_db, list_chats, list_documents)
+                           init_db, list_chats, list_documents, list_tasks)
 from core.documents import DocumentError, build_attachments
 from core.llm import AssistantError, stream_reply
+
+REMINDER_DAYS = 3       # remind about tasks due within this many days
+MAX_REMINDERS = 5       # keeps the box small; the rest are on the Tasks page
 
 # ---------- Page setup ----------
 st.set_page_config(page_title="College Assistant", page_icon="🎓", layout="centered")
@@ -61,6 +66,35 @@ def show_message(content):
                 st.caption(f"📎 Read from: {block['text']}")
 
 
+def due_text(days_left: int) -> str:
+    """Days until the due date in words, like "due tomorrow"."""
+    if days_left < 0:
+        return f"overdue by {-days_left} day{'s' if days_left < -1 else ''}"
+    return {0: "due today", 1: "due tomorrow"}.get(days_left, f"due in {days_left} days")
+
+
+def show_reminder():
+    """A box with overdue tasks and tasks due soon. Shows nothing if there are none."""
+    urgent = []
+    for task in list_tasks("pending"):  # nearest due date first
+        days_left = (date.fromisoformat(task["due_date"]) - date.today()).days
+        if days_left <= REMINDER_DAYS:
+            urgent.append((task, days_left))
+    if not urgent:
+        return
+
+    with st.container(border=True):
+        st.markdown("**⏰ Deadlines coming up**")
+        for task, days_left in urgent[:MAX_REMINDERS]:
+            icon = "🔴" if days_left <= 0 else "🟡"
+            subject = f" ({task['subject']})" if task["subject"] else ""
+            st.text(f"{icon} {task['title']}{subject}: {due_text(days_left)}")
+        if len(urgent) > MAX_REMINDERS:
+            st.caption(f"and {len(urgent) - MAX_REMINDERS} more")
+        if st.button("✅ Open my tasks"):
+            st.switch_page("pages/3_Tasks.py")
+
+
 # ---------- Sidebar ----------
 with st.sidebar:
     if st.button("⬆️ Upload a document", type="primary", use_container_width=True):
@@ -106,6 +140,9 @@ with st.sidebar:
                 if is_open:
                     start_new_chat()
                 st.rerun()
+
+# ---------- Deadline reminder ----------
+show_reminder()
 
 # ---------- Welcome message (only when the chat is empty) ----------
 if not st.session_state.messages:
@@ -180,7 +217,8 @@ if prompt := st.chat_input("Ask me anything about your studies..."):
         st.session_state.messages.append({"role": "assistant", "content": content})
         add_message(st.session_state.chat_id, "assistant", content)
 
-        # Redraw once so the new chat shows up in the sidebar list
+        # Redraw once so the new chat shows up in the sidebar list, and the
+        # deadline reminder includes any task that was just added or completed
         # (skipped after an error, because redrawing would hide the message)
-        if is_new_chat and reply:
+        if reply and (is_new_chat or notes):
             st.rerun()
