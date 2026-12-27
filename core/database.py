@@ -188,6 +188,18 @@ def get_timetable(day: str | None = None) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def find_clash(day: str, start_time: str, end_time: str) -> dict | None:
+    """The first saved class that overlaps this time on the same day, or None."""
+    with get_connection() as conn:
+        row = conn.execute(
+            # Two classes overlap if each one starts before the other one ends
+            "SELECT * FROM timetable WHERE day = ? AND start_time < ? AND end_time > ? "
+            "ORDER BY start_time LIMIT 1",
+            (day, end_time, start_time),
+        ).fetchone()
+    return dict(row) if row else None
+
+
 def delete_class(class_id: int) -> None:
     with get_connection() as conn:
         conn.execute("DELETE FROM timetable WHERE id = ?", (class_id,))
